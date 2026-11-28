@@ -73,6 +73,16 @@ const PROBE_TIMEOUT = 5_000
 const HEADER_MISMATCH = -32020
 const toError = (error: unknown) => (error instanceof Error ? error : new Error(String(error)))
 
+const sortObjectKeys = <T>(value: T): T => {
+  if (Array.isArray(value)) return value.map(sortObjectKeys) as T
+  if (!isRecord(value)) return value
+  return Object.fromEntries(
+    Object.keys(value)
+      .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
+      .map((key) => [key, sortObjectKeys(value[key])]),
+  ) as T
+}
+
 // HTTP statuses and network error codes live on error properties and are lost once flattened to a message.
 const describe = (error: unknown) => {
   if (!(error instanceof Error)) return String(error)
@@ -879,16 +889,18 @@ export const connect = Effect.fnUntraced(function* (options: ConnectOptions) {
                       title: typeof tool.title === "string" ? tool.title : undefined,
                       description: typeof tool.description === "string" ? tool.description : undefined,
                       // Providers that check tool parameters against the JSON Schema metaschema reject the
-                      // whole request over a malformed top level. Nested property schemas are left as sent.
-                      inputSchema: {
+                      // whole request over a malformed top level. Canonicalize object key order
+                      // recursively (preserving array order) so reordered wire JSON does not churn
+                      // prompt caches or Code Mode tool signatures.
+                      inputSchema: sortObjectKeys({
                         ...inputSchema,
                         type: "object",
                         ...(isRecord(properties) ? { properties } : {}),
                         ...(Array.isArray(required) && required.every((key): key is string => typeof key === "string")
                           ? { required }
                           : {}),
-                      },
-                      outputSchema: isRecord(tool.outputSchema) ? tool.outputSchema : undefined,
+                      }),
+                      outputSchema: isRecord(tool.outputSchema) ? sortObjectKeys(tool.outputSchema) : undefined,
                       annotations: isRecord(tool.annotations) ? tool.annotations : undefined,
                       execution: isRecord(tool.execution) ? tool.execution : undefined,
                       _meta: isRecord(tool._meta) ? tool._meta : undefined,

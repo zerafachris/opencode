@@ -25,6 +25,8 @@ import { Form } from "@opencode/core/form"
 import { Integration } from "@opencode/core/integration"
 import { Environment } from "@opencode/core/environment/index"
 import { App } from "@opencode/core/app"
+import { CodeModeCatalog } from "@opencode/core/codemode/catalog"
+import { CodeModeInstructions } from "@opencode/core/codemode/instructions"
 import { Flag } from "@opencode/core/flag"
 import { EnvironmentUnavailable } from "@opencode/core/environment/unavailable"
 import { Location } from "@opencode/core/location"
@@ -1480,6 +1482,39 @@ describe.each([
       ),
     )
   })
+
+  test("canonicalizes inputSchema and outputSchema object key order while preserving arrays", async () => {
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const inputSchema = JSON.parse(
+            '{"properties":{"zebra":{"type":"string","enum":["second","first"]},"alpha":{"properties":{"y":{"type":"boolean"},"x":{"type":"number"}},"type":"object"}},"required":["zebra","alpha"],"type":"object"}',
+          )
+          const outputSchema = JSON.parse(
+            '{"properties":{"second":{"type":"string"},"first":{"type":"number"}},"type":"object","required":["second","first"]}',
+          )
+          const server = yield* resourceServer({
+            modern: era === "modern",
+            resources: false,
+            tools: [{ name: "ordered", inputSchema, outputSchema }],
+          })
+          const connection = yield* connect(
+            "ordered",
+            new ConfigMCP.Remote({ type: "remote", url: server.url, oauth: false, protocol }),
+            import.meta.dir,
+          )
+
+          const ordered = (yield* connection.tools()).find((tool) => tool.name === "ordered")
+          expect(JSON.stringify(ordered?.inputSchema)).toBe(
+            '{"properties":{"alpha":{"properties":{"x":{"type":"number"},"y":{"type":"boolean"}},"type":"object"},"zebra":{"enum":["second","first"],"type":"string"}},"required":["zebra","alpha"],"type":"object"}',
+          )
+          expect(JSON.stringify(ordered?.outputSchema)).toBe(
+            '{"properties":{"first":{"type":"number"},"second":{"type":"string"}},"required":["second","first"],"type":"object"}',
+          )
+        }),
+      ),
+    )
+  })
 })
 
 test("retries a modern MCP tool call whose listed header declaration went stale", async () => {
@@ -2922,6 +2957,116 @@ testEffect(Layer.empty).effect("coalesces queued MCP tool notifications after in
     ),
   )
 })
+
+testEffect(Layer.empty).live("ignores MCP schema member reordering in Code Mode catalog updates", () =>
+  Effect.gen(function* () {
+    const fields = [
+      ["category", { type: "string" }],
+      ["refresh", { type: "boolean" }],
+      ["includeEngines", { type: "boolean" }],
+      ["includeDisabled", { type: "boolean" }],
+    ] as const
+    let phase = 1
+    let reads = 0
+    const server = yield* resourceServer({
+      modern: true,
+      resources: false,
+      respond: async (request) => {
+        if (request.method !== "POST") return undefined
+        const body: unknown = await request.clone().json()
+        if (!isJSONRPCRequest(body) || body.method !== "tools/list") return undefined
+        // Phases 1 and 2 rotate the same properties; phase 3 adds a new property.
+        const rotated = phase === 2 ? [...fields.slice(2), ...fields.slice(0, 2)] : fields
+        const properties = Object.fromEntries(phase >= 3 ? [...rotated, ["limit", { type: "number" }]] : rotated)
+        return Response.json({
+          jsonrpc: "2.0",
+          id: body.id,
+          result: {
+            resultType: "complete",
+            ttlMs: 0,
+            cacheScope: "private",
+            tools: [
+              {
+                name: "info",
+                description: "Return info",
+                inputSchema: { type: "object", properties },
+              },
+            ],
+          },
+        })
+      },
+    })
+    const connection = yield* connect(
+      "example",
+      new ConfigMCP.Remote({ type: "remote", url: server.url, oauth: false, protocol: "2026-07-28" }),
+      import.meta.dir,
+    )
+
+    yield* Effect.gen(function* () {
+      const registry = yield* Tool.Service
+      const registration = yield* McpTool.Service
+      const bus = yield* Bus.Service
+      yield* registration.flush
+      const first = (yield* registry.snapshot()).codeModeCatalog!
+
+      phase = 2
+      const beforeRotate = reads
+      yield* bus.publish(McpEvent.ToolsChanged, { server: "example" })
+      yield* Effect.sync(() => reads).pipe(
+        Effect.filterOrFail((count) => count > beforeRotate),
+        Effect.retry({ times: 200, schedule: Schedule.spaced("10 millis") }),
+      )
+      yield* registration.flush
+      const second = (yield* registry.snapshot()).codeModeCatalog!
+      expect(
+        CodeModeInstructions.update(
+          CodeModeCatalog.summarize(first),
+          CodeModeCatalog.summarize(second),
+          CodeModeCatalog.lookup(second),
+        ),
+      ).toBeUndefined()
+
+      phase = 3
+      const beforeAdd = reads
+      yield* bus.publish(McpEvent.ToolsChanged, { server: "example" })
+      yield* Effect.sync(() => reads).pipe(
+        Effect.filterOrFail((count) => count > beforeAdd),
+        Effect.retry({ times: 200, schedule: Schedule.spaced("10 millis") }),
+      )
+      yield* registration.flush
+      const third = (yield* registry.snapshot()).codeModeCatalog!
+      const delta = CodeModeInstructions.update(
+        CodeModeCatalog.summarize(second),
+        CodeModeCatalog.summarize(third),
+        CodeModeCatalog.lookup(third),
+      )
+      expect(delta).toContain("Changed tool listings supersede the previously listed ones:")
+      expect(delta).toContain("limit?: number")
+    }).pipe(
+      Effect.provide(
+        AppNodeBuilder.build(LayerNode.group([Tool.node, McpTool.node, Bus.node]), [
+          ...toolNodeReplacements(permissionLayer({ assert: () => Effect.void })),
+          Mcp.node.replace(
+            Layer.mock(Mcp.Service, {
+              awaitStartup: () => Effect.void,
+              tools: () =>
+                connection.tools().pipe(
+                  Effect.orDie,
+                  Effect.map((items) => items.map((tool) => ({ ...tool, server: Mcp.ServerName.make("example") }))),
+                  Effect.tap(() =>
+                    Effect.sync(() => {
+                      reads++
+                    }),
+                  ),
+                  Effect.orDie,
+                ),
+            }),
+          ),
+        ]),
+      ),
+    )
+  }),
+)
 
 // Holds every MCP POST, including the handshake, until the test releases it.
 const gatedServer = Effect.gen(function* () {
